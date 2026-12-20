@@ -7,7 +7,8 @@
     "dev": "concurrently \"nodemon src/server.js\" \"nodemon src/workers/inviteWorker.js\" \"nodemon src/workers/reminderWorker.js\"",
     "start": "node src/server.js",
     "worker:invite": "node src/workers/inviteWorker.js",
-    "worker:reminder": "node src/workers/reminderWorker.js"
+    "worker:reminder": "node src/workers/reminderWorker.js",
+    "test:phase1": "vitest run tests/phase1-current"
   },
   "keywords": [],
   "author": "",
@@ -36,6 +37,8 @@
     "uuid": "^13.0.0"
   },
   "devDependencies": {
-    "concurrently": "^9.2.1"
+    "concurrently": "^9.2.1",
+    "supertest": "^7.3.2",
+    "vitest": "^4.1.12"
   }
 }
