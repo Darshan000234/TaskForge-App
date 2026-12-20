@@ -87,8 +87,8 @@ const Signup_login = () => {
   const validateSignup = () => {
     const newErrors = {};
     if (!formData.Username.trim()) newErrors.Username = 'Username is required';
-    else if (formData.Username.length < 20)
-      newErrors.Username = 'Username hast at most 20 characters';
+    else if (formData.Username.trim().length > 20) 
+      newErrors.Username = "Username must be at most 20 characters";
     if (!formData.email.trim()) newErrors.email = 'Email is required';
     else if (!validateEmail(formData.email)) newErrors.email = 'Email must be a valid Gmail address';
     if (!formData.password.trim()) newErrors.Password = 'Password is required';

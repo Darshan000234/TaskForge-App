@@ -4,6 +4,6 @@ import { readLimiter } from "../../middlewares/RateLimiter.js";
 
 const router = express.Router();
 
-router.get('/', readLimiter, AuditData);
+router.get("/", readLimiter, AuditData);
 
 export default router;

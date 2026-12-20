@@ -20,7 +20,7 @@ const worker = new Worker(
         });
 
         if (!task) return;
-        if (task.Status === "Done") return;
+        if (task.Status === "done") return;
         const emails = task.assignees
             .map(a => a.user?.email)
             .filter(Boolean);

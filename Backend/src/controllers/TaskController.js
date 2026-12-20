@@ -1,3 +1,5 @@
+// Backend/src/controllers/TaskController.js
+
 import prisma from "../config/prisma.js";
 import { getIO } from "../utils/socket.js";
 import { userSockets } from "../utils/userSockets.js";
@@ -7,776 +9,1095 @@ import { reminderQueue } from "../queue/reminderQueue.js";
 import { redis } from "../config/redis.js";
 import { buildDueWhere } from "../utils/taskDueFilter.js";
 import { perfNow, elapsedMs, logPerformance } from "../utils/performance.js";
+import { getOrganizationAccess, getProjectAccess } from "../middlewares/RBACMiddleware.js";
+import { AppError } from "../utils/AppError.js";
+import { asyncHandler } from "../middlewares/asyncHandler.js";
+import {
+  getOrgDataVersion,
+  bumpOrgDataVersion,
+  bumpProjectListVersion,
+} from "../utils/cacheVersion.js";
 
-const invalidateTaskCaches = async ({ taskId, projectId, orgId }) => {
-  const keys = [];
-  if (taskId) keys.push(`task:${taskId}`, `taskAssignees:${taskId}`);
-  if (orgId) {
-    const statsKeys = await redis.keys(`taskStats:${orgId}:*`);
-    keys.push(...statsKeys);
-    const orgTaskKeys = await redis.keys(`orgTasks:${orgId}:*`);
-    keys.push(...orgTaskKeys);
-    const orgStatsKeys = await redis.keys(`stats:*:${orgId}`);
-    keys.push(...orgStatsKeys);
-  }
-  if (keys.length) await redis.del(...keys);
+const ACTION = {
+  CREATED: "CREATED",
+  UPDATED: "UPDATED",
+  DELETED: "DELETED",
+  ASSIGNED: "ASSIGNED",
+  UNASSIGNED: "UNASSIGNED",
+  STATUS_CHANGED: "STATUS_CHANGED",
+  PRIORITY_CHANGED: "PRIORITY_CHANGED",
 };
 
-const A = { CREATED: "CREATED", UPDATED: "UPDATED", DELETED: "DELETED", ASSIGNED: "ASSIGNED", UNASSIGNED: "UNASSIGNED", STATUS_CHANGED: "STATUS_CHANGED", PRIORITY_CHANGED: "PRIORITY_CHANGED" };
-const RT = { TASK: "TASK", PROJECT: "PROJECT", MEMBER: "MEMBER", ORG: "ORG" };
-const meta = (req) => ({ ip: req.ip, userAgent: req.headers["user-agent"] ?? null });
+const RESOURCE = { TASK: "TASK" };
 
-export const TaskData = async (req, res) => {
-  const proj_id = Number(req.params.proj_id);
-  const { cursor, limit = 10, status, priority, search, due } = req.query;
+const REMINDER_OFFSET_MS = 60 * 60 * 1000;
 
-  try {
+const meta = (req) => ({
+  ip: req.ip,
+  userAgent: req.headers["user-agent"] ?? null,
+});
 
-    const take = Number(limit) + 1;
-    const dueWhere = buildDueWhere(due);
+const parseId = (value, label = "ID") => {
+  const id = Number(value);
 
-    // Build status conditions as an array first so status + due=overdue
-    // (both target Status) combine via AND instead of one overwriting
-    // the other through object-key collision.
-    const statusConditions = [];
-    if (status) statusConditions.push({ Status: status });
-    if (dueWhere.Status) statusConditions.push({ Status: dueWhere.Status });
-    const member = await prisma.proj_member.findUnique({
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    throw new AppError(`Invalid ${label}`, 400, "INVALID_ID");
+  }
+
+  return id;
+};
+
+const requireRole = (role, requiredRole) => {
+  const allowed =
+    role === "admin" ||
+    role === requiredRole ||
+    (requiredRole === "member" && role === "manager");
+
+  if (!allowed) {
+    throw new AppError("Forbidden", 403, "INSUFFICIENT_ROLE");
+  }
+};
+
+// Reuse middleware-loaded access if it matches the resource; otherwise
+// revalidate for defense in depth.
+const authorizeProject = async (req, projectId) => {
+  if (req.projectAccess?.projectId === projectId) {
+    return req.projectAccess;
+  }
+
+  return getProjectAccess(req.user.id, projectId);
+};
+
+const authorizeTask = async (req, taskId) => {
+  if (req.taskAccess?.taskId === taskId) {
+    return req.taskAccess;
+  }
+
+  const task = await prisma.task.findUnique({
+    where: { id: taskId },
+    select: { id: true, project_id: true, org_id: true },
+  });
+
+  if (!task) {
+    throw new AppError("Task not found", 404, "TASK_NOT_FOUND");
+  }
+
+  const access = await getProjectAccess(req.user.id, task.project_id);
+
+  if (access.orgId !== task.org_id) {
+    throw new AppError("Task scope mismatch", 403, "TASK_SCOPE_MISMATCH");
+  }
+
+  if (access.role !== "admin" && access.role !== "manager") {
+    const assignment = await prisma.task_assignee.findUnique({
       where: {
-        proj_id_member_id: {
-          proj_id: proj_id,
-          member_id: req.user.id
-        }
-      }
-    })
-    const where = {
-      project_id: proj_id,
-      ...(member.role === "member" && {
-        assignees: {
-          some: {
-            user_id: req.user.id,
-          },
-        },
-      }),
-      ...(priority && { priority }),
-      ...(dueWhere.dueDate && { dueDate: dueWhere.dueDate }),
-      ...(search && {
-        OR: [
-          { name: { contains: search, mode: "insensitive" } },
-          { Description: { contains: search, mode: "insensitive" } },
-        ],
-      }),
-      ...(statusConditions.length === 1 && statusConditions[0]),
-      ...(statusConditions.length > 1 && { AND: statusConditions }),
-    };
-
-    const tasks = await prisma.task.findMany({
-      where,
-      take,
-      ...(cursor && { cursor: { id: Number(cursor) }, skip: 1 }),
-      orderBy: { id: "desc" },
-      select: {
-        id: true,
-        name: true,
-        Description: true,
-        Status: true,
-        priority: true,
-        dueDate: true,
-        _count: { select: { assignees: true } },
+        task_id_user_id: { task_id: taskId, user_id: req.user.id },
       },
+      select: { id: true },
     });
 
-    const hasMore = tasks.length > Number(limit);
-    if (hasMore) tasks.pop();
-
-    const result = tasks.map((t) => ({
-      id: t.id,
-      name: t.name,
-      Description: t.Description,
-      Status: t.Status,
-      priority: t.priority,
-      dueDate: t.dueDate,
-      assigneeCount: t._count.assignees,
-      assignees: null,
-    }));
-
-    const nextCursor = hasMore ? tasks[tasks.length - 1].id : null;
-    const result_payload = { result, nextCursor, hasMore };
-    res.status(200).json(result_payload);
-  } catch (error) {
-    res.status(500).json({ message: error.message });
+    if (!assignment) {
+      throw new AppError("Forbidden", 403, "TASK_ACCESS_DENIED");
+    }
   }
+
+  return {
+    taskId: task.id,
+    projectId: task.project_id,
+    orgId: task.org_id,
+    role: access.role,
+  };
 };
 
-export const OneTaskData = async (req, res) => {
-  const id = Number(req.params.id);
-  const cacheKey = `task:${id}`;
-  try {
-    const cached = await redis.get(cacheKey);
-    if (cached) {
-      return res.status(202).json({ result: JSON.parse(cached) });
-    }
+const invalidateTaskCaches = async ({
+  taskId,
+  orgId,
+  projectId,
+  userIds = [],
+}) => {
+  const operations = [];
 
-    const tasks = await prisma.task.findUnique({
-      where: { id: id },
-      include: {
-        assignees: {
-          include: {
-            user: {
-              select: {
-                id: true,
-                name: true,
-                email: true
-              }
-            }
-          }
-        },
-        project: {
-          select: {
-            name: true
-          }
-        }
-      }
-    });
-
-    if (!tasks) {
-      return res.status(404).json({
-        message: "Task not found"
-      });
-    }
-
-    const result = {
-      id: tasks.id,
-      name: tasks.name,
-      Description: tasks.Description,
-      Status: tasks.Status,
-      priority: tasks.priority,
-      dueDate: tasks.dueDate,
-      projectId: tasks.project_id,
-      proj_name: tasks.project.name,
-      orgId: tasks.org_id,
-      assignees: tasks.assignees.map(a => a.user)
-    };
-
-    await redis.set(cacheKey, JSON.stringify(result), "EX", 60);
-
-    res.status(202).json({ result });
-  } catch (error) {
-    res.status(404).json({ message: error.message });
+  if (taskId != null) {
+    operations.push(
+      redis.del(`task:${taskId}`, `taskAssignees:${taskId}`),
+    );
   }
-}
 
-export const addmemberData = async (req, res) => {
-  const projectId = Number(req.params.proj_id);
-  const org_id = Number(req.params.org_id);
-  const task_id = Number(req.params.id);
-  // console.log(projectId);
-
-  try {
-    const proj = await prisma.project.findUnique({
-      where: { id: projectId },
-    });
-
-    if (!proj) {
-      return res.status(404).json({ message: "Project not found" });
-    }
-
-    const assignedUsers = await prisma.task_assignee.findMany({
-      where: { task_id },
-      select: { user_id: true },
-    });
-
-    const assignedIds = assignedUsers.map((u) => u.user_id);
-
-    const users = await prisma.org_member.findMany({
-      where: {
-        org_id,
-        role: { not: "admin" },
-        member_id: {
-          notIn: [...assignedIds, proj.assigned_to],
-        },
-      },
-      select: {
-        member_id: true,
-        member_email: true
-      },
-    });
-
-    const formatted = users.map((u) => ({
-      receiver_id: u.member_id,
-      receiver_email: u.member_email,
-    }));
-
-    res.status(200).json({ member: formatted });
-
-  } catch (error) {
-    console.log("addmemberData");
-    console.log(error.message);
-    res.status(500).json({ message: error.message });
+  // Advance the version rather than scanning Redis keys with KEYS in
+  // production. Existing versioned dashboard/list caches become stale.
+  if (orgId != null) {
+    operations.push(bumpOrgDataVersion(orgId));
   }
+
+  if (projectId != null && orgId != null) {
+    operations.push(bumpProjectListVersion(orgId));
+  }
+
+  for (const userId of userIds) {
+    if (projectId != null) {
+      operations.push(redis.del(`memberTasks:${projectId}:${userId}`));
+    }
+  }
+
+  await Promise.all(operations);
 };
 
-export const AddTask = async (req, res) => {
-  const data = req.body.task;
-  const projectId = Number(req.body.proj_id);
-  const orgId = Number(req.body.orgId);
-  const userId = req.user.id;
-  const io = getIO();
-  const userIds = data.assignees;
+const scheduleReminder = async (taskId, dueDateValue) => {
+  const dueDate = new Date(dueDateValue);
 
-  if (!data || !Array.isArray(data.assignees))
-    return res.status(400).json({ message: "Invalid task data" });
+  if (Number.isNaN(dueDate.getTime())) {
+    throw new AppError("Invalid task due date", 400, "INVALID_DUE_DATE");
+  }
 
-  const validMembers = await prisma.org_member.findMany({
-    where: {
-      org_id: orgId,
-      member_id: {
-        in: userIds,
-      },
+  const delay = Math.max(
+    0,
+    dueDate.getTime() - Date.now() - REMINDER_OFFSET_MS,
+  );
+
+  await reminderQueue.add(
+    "task_reminder",
+    { taskId },
+    {
+      delay,
+      jobId: `task_reminder_${taskId}`,
+      removeOnComplete: true,
     },
+  );
+};
+
+const taskSelect = {
+  id: true,
+  name: true,
+  Description: true,
+  Status: true,
+  priority: true,
+  dueDate: true,
+  project_id: true,
+  org_id: true,
+  createdAt: true,
+};
+
+const taskResponse = (task, assignees = []) => ({
+  id: task.id,
+  name: task.name,
+  Description: task.Description,
+  Status: task.Status,
+  priority: task.priority,
+  dueDate: task.dueDate,
+  projectId: task.project_id,
+  orgId: task.org_id,
+  assignees,
+});
+
+const logAudit = (data) => auditService.log(data);
+
+const uniquePositiveIds = (values, label = "user IDs") => {
+  if (!Array.isArray(values)) {
+    throw new AppError(`${label} must be an array`, 400, "INVALID_ARRAY");
+  }
+
+  const ids = values.map((value) => parseId(value, "user ID"));
+
+  if (new Set(ids).size !== ids.length) {
+    throw new AppError(`${label} must not contain duplicates`, 400, "DUPLICATE_IDS");
+  }
+
+  return ids;
+};
+
+const emitTaskUpdate = (projectId, taskId, payload) => {
+  const io = getIO();
+  io.to(`project_${projectId}`).emit("updateTask", payload);
+  io.to(`task_${taskId}`).emit("updateTask", payload);
+};
+
+/**
+ * GET /proj/task/:proj_id
+ * Admin/manager sees all project tasks; members see only assigned tasks.
+ */
+export const TaskData = asyncHandler(async (req, res) => {
+  const projectId = parseId(req.params.proj_id, "project ID");
+  const access = await authorizeProject(req, projectId);
+
+  const rawLimit = req.query.limit === undefined ? 10 : Number(req.query.limit);
+
+  if (!Number.isSafeInteger(rawLimit) || rawLimit < 1) {
+    throw new AppError("Invalid limit", 400, "INVALID_LIMIT");
+  }
+
+  const limit = Math.min(rawLimit, 50);
+  const cursor = req.query.cursor
+    ? parseId(req.query.cursor, "cursor")
+    : null;
+  const search =
+    typeof req.query.search === "string" ? req.query.search.trim() : "";
+  const dueWhere = buildDueWhere(req.query.due);
+
+  const statuses = [];
+  if (req.query.status) statuses.push({ Status: String(req.query.status) });
+  if (dueWhere.Status) statuses.push({ Status: dueWhere.Status });
+
+  const where = {
+    project_id: projectId,
+    ...(access.role === "member" && {
+      assignees: { some: { user_id: req.user.id } },
+    }),
+    ...(req.query.priority && { priority: String(req.query.priority) }),
+    ...(dueWhere.dueDate && { dueDate: dueWhere.dueDate }),
+    ...(search && {
+      OR: [
+        { name: { contains: search, mode: "insensitive" } },
+        { Description: { contains: search, mode: "insensitive" } },
+      ],
+    }),
+    ...(statuses.length === 1 && statuses[0]),
+    ...(statuses.length > 1 && { AND: statuses }),
+  };
+
+  const tasks = await prisma.task.findMany({
+    where,
+    take: limit + 1,
+    ...(cursor && { cursor: { id: cursor }, skip: 1 }),
+    orderBy: { id: "desc" },
     select: {
-      member_id: true,
+      ...taskSelect,
+      _count: { select: { assignees: true } },
     },
   });
 
-  if (validMembers.length !== userIds.length) {
-    return res.status(404).json({
-      message: "One or more selected users are no longer part of the organization.",
-    });
+  const hasMore = tasks.length > limit;
+  if (hasMore) tasks.pop();
+
+  return res.status(200).json({
+    result: tasks.map((task) => ({
+      ...task,
+      assigneeCount: task._count.assignees,
+      _count: undefined,
+    })),
+    nextCursor: hasMore ? tasks[tasks.length - 1]?.id ?? null : null,
+    hasMore,
+  });
+});
+
+/**
+ * GET /proj/task/:id/one
+ */
+export const OneTaskData = asyncHandler(async (req, res) => {
+  const taskId = parseId(req.params.id, "task ID");
+  const access = await authorizeTask(req, taskId);
+
+  // Cache is checked only after permission verification. A cache hit never
+  // substitutes for authorization.
+  const cacheKey = `task:${taskId}`;
+  const cached = await redis.get(cacheKey);
+
+  if (cached) {
+    return res.status(200).json({ result: JSON.parse(cached) });
   }
 
-  try {
-    const memberIds = data.assignees;
-    const existingMembers = await prisma.proj_member.findMany({
-      where: { proj_id: projectId }, select: { member_id: true },
-    });
-    const existingIds = new Set(existingMembers.map((m) => m.member_id));
-    const newMembers = memberIds.filter((id) => !existingIds.has(id));
+  const task = await prisma.task.findUnique({
+    where: { id: taskId },
+    select: {
+      ...taskSelect,
+      assignees: {
+        select: {
+          user: { select: { id: true, name: true, email: true } },
+        },
+      },
+      project: { select: { name: true } },
+    },
+  });
 
-    if (newMembers.length > 0) {
-      await prisma.proj_member.createMany({
-        data: newMembers.map((uid) => ({ proj_id: projectId, org_id: orgId, member_id: uid, role: "member" })),
+  if (!task) {
+    throw new AppError("Task not found", 404, "TASK_NOT_FOUND");
+  }
+
+  if (task.project_id !== access.projectId || task.org_id !== access.orgId) {
+    throw new AppError("Task scope mismatch", 403, "TASK_SCOPE_MISMATCH");
+  }
+
+  const result = {
+    ...taskResponse(
+      task,
+      task.assignees.map((entry) => entry.user),
+    ),
+    proj_name: task.project.name,
+  };
+
+  await redis.set(cacheKey, JSON.stringify(result), "EX", 60);
+
+  return res.status(200).json({ result });
+});
+
+/**
+ * GET /proj/task/:id/addmemberdata/:proj_id/:org_id
+ * Admin/manager only.
+ */
+export const addmemberData = asyncHandler(async (req, res) => {
+  const taskId = parseId(req.params.id, "task ID");
+  const projectId = parseId(req.params.proj_id, "project ID");
+  const orgId = parseId(req.params.org_id, "org ID");
+
+  const [access, task, project] = await Promise.all([
+    authorizeProject(req, projectId),
+    prisma.task.findUnique({
+      where: { id: taskId },
+      select: { id: true, project_id: true, org_id: true },
+    }),
+    prisma.project.findUnique({
+      where: { id: projectId },
+      select: { id: true, org_id: true, assigned_to: true },
+    }),
+  ]);
+
+  requireRole(access.role, "manager");
+
+  if (!task || task.project_id !== projectId || task.org_id !== orgId) {
+    throw new AppError("Task not found in this project", 404, "TASK_NOT_FOUND");
+  }
+
+  if (!project || project.org_id !== orgId) {
+    throw new AppError("Project not found in this organization", 404, "PROJECT_NOT_FOUND");
+  }
+
+  const assigned = await prisma.task_assignee.findMany({
+    where: { task_id: taskId },
+    select: { user_id: true },
+  });
+
+  const excludedIds = new Set(assigned.map((item) => item.user_id));
+  if (project.assigned_to) excludedIds.add(project.assigned_to);
+
+  const users = await prisma.org_member.findMany({
+    where: {
+      org_id: orgId,
+      role: { not: "admin" },
+      ...(excludedIds.size > 0 && {
+        member_id: { notIn: [...excludedIds] },
+      }),
+    },
+    select: {
+      member_id: true,
+      member_email: true,
+    },
+    orderBy: { member_id: "asc" },
+  });
+
+  return res.status(200).json({
+    member: users.map((user) => ({
+      receiver_id: user.member_id,
+      receiver_email: user.member_email,
+    })),
+  });
+});
+
+/**
+ * POST /proj/task/add
+ * Admin/manager only. New task + assignees + any missing project memberships
+ * are created atomically.
+ */
+export const AddTask = asyncHandler(async (req, res) => {
+  const input = req.body?.task;
+  const projectId = parseId(req.body?.proj_id, "project ID");
+
+  if (!input || typeof input !== "object") {
+    throw new AppError("Task data is required", 400, "TASK_DATA_REQUIRED");
+  }
+
+  const access = await authorizeProject(req, projectId);
+  requireRole(access.role, "manager");
+
+  const name = typeof input.name === "string" ? input.name.trim() : "";
+  const description =
+    typeof input.Description === "string" ? input.Description.trim() : "";
+  const status = typeof input.Status === "string" ? input.Status.trim() : "";
+  const priority = typeof input.priority === "string" ? input.priority.trim() : "";
+  const dueDate = new Date(input.dueDate);
+  const userIds = uniquePositiveIds(input.assignees ?? [], "assignees");
+
+  if (!name || !description || !status || !priority) {
+    throw new AppError(
+      "name, Description, Status and priority are required",
+      400,
+      "INVALID_TASK_DATA",
+    );
+  }
+
+  if (Number.isNaN(dueDate.getTime())) {
+    throw new AppError("Invalid due date", 400, "INVALID_DUE_DATE");
+  }
+
+  // The project ID determines the organization; do not trust a client-sent
+  // orgId when assigning task members.
+  const project = await prisma.project.findUnique({
+    where: { id: projectId },
+    select: { id: true, org_id: true },
+  });
+
+  if (!project || project.org_id !== access.orgId) {
+    throw new AppError("Project not found", 404, "PROJECT_NOT_FOUND");
+  }
+
+  const validMembers = userIds.length
+    ? await prisma.org_member.findMany({
+        where: {
+          org_id: project.org_id,
+          member_id: { in: userIds },
+        },
+        select: { member_id: true },
+      })
+    : [];
+
+  if (validMembers.length !== userIds.length) {
+    throw new AppError(
+      "Every assignee must be a member of this organization",
+      400,
+      "INVALID_ASSIGNEE",
+    );
+  }
+
+  const created = await prisma.$transaction(async (tx) => {
+    const task = await tx.task.create({
+      data: {
+        name,
+        Description: description,
+        Status: status,
+        priority,
+        dueDate,
+        project_id: projectId,
+        org_id: project.org_id,
+        created_by: req.user.id,
+      },
+    });
+
+    if (userIds.length) {
+      await tx.proj_member.createMany({
+        data: userIds.map((memberId) => ({
+          proj_id: projectId,
+          org_id: project.org_id,
+          member_id: memberId,
+          role: "member",
+        })),
+        skipDuplicates: true,
+      });
+
+      await tx.task_assignee.createMany({
+        data: userIds.map((userId) => ({
+          task_id: task.id,
+          user_id: userId,
+          proj_id: projectId,
+          org_id: project.org_id,
+        })),
         skipDuplicates: true,
       });
     }
 
-    const task = await prisma.task.create({
+    return task;
+  });
+
+  const assignedUsers = userIds.length
+    ? await prisma.user.findMany({
+        where: { id: { in: userIds } },
+        select: { id: true, name: true, email: true },
+      })
+    : [];
+
+  const result = taskResponse(created, assignedUsers);
+
+  // The database operation is complete before socket/cache/queue work.
+  await Promise.all([
+    invalidateTaskCaches({
+      taskId: created.id,
+      orgId: project.org_id,
+      projectId,
+      userIds,
+    }),
+    logAudit({
+      orgId: project.org_id,
+      proj_id: projectId,
+      userId: req.user.id,
+      action: ACTION.CREATED,
+      resourceType: RESOURCE.TASK,
+      resourceId: String(created.id),
+      newValue: {
+        name,
+        Status: status,
+        priority,
+        dueDate,
+        assignees: assignedUsers.map(({ id, name }) => ({ id, name })),
+      },
+      metadata: meta(req),
+    }),
+    scheduleReminder(created.id, dueDate),
+  ]);
+
+  const io = getIO();
+  io.to(`project_${projectId}`).emit("add_task", { task: result });
+  io.to(`project_${projectId}`).emit("add task", { memberIds: userIds });
+
+  for (const memberId of userIds) {
+    const userSocketData = userSockets.get(memberId);
+    if (!userSocketData) continue;
+
+    // Keep the existing userSockets data shape compatible.
+    const socketIds = userSocketData.sockets ?? userSocketData;
+    for (const socketId of socketIds) {
+      io.to(socketId).emit("add_proj", { projectId });
+    }
+  }
+
+  return res.status(201).json({ task: result });
+});
+
+/**
+ * POST /proj/task/delete
+ */
+export const DeleteTask = asyncHandler(async (req, res) => {
+  const taskId = parseId(req.body?.id, "task ID");
+  const access = await authorizeTask(req, taskId);
+  requireRole(access.role, "manager");
+
+  const task = await prisma.task.findUnique({
+    where: { id: taskId },
+    select: taskSelect,
+  });
+
+  if (!task) {
+    throw new AppError("Task not found", 404, "TASK_NOT_FOUND");
+  }
+
+  const assigneeRows = await prisma.task_assignee.findMany({
+    where: { task_id: taskId },
+    select: { user_id: true },
+  });
+
+  const memberIds = assigneeRows.map((row) => row.user_id);
+
+  await prisma.$transaction(async (tx) => {
+    await tx.auditLog.create({
       data: {
-        name: data.name, Description: data.Description, Status: data.Status,
-        priority: data.priority, dueDate: new Date(data.dueDate),
-        project_id: projectId, org_id: orgId,
+        orgId: task.org_id,
+        proj_id: task.project_id,
+        userId: req.user.id,
+        action: ACTION.DELETED,
+        resourceType: RESOURCE.TASK,
+        resourceId: String(taskId),
+        oldValue: {
+          name: task.name,
+          Status: task.Status,
+          priority: task.priority,
+          dueDate: task.dueDate,
+        },
+        metadata: meta(req),
       },
     });
-    task.dueDate = data.dueDate;
 
-    await prisma.task_assignee.createMany({
-      data: memberIds.map((id) => ({ task_id: task.id, user_id: id, proj_id: projectId, org_id: orgId })),
-      skipDuplicates: true,
-    });
+    await tx.task.delete({ where: { id: taskId } });
+  });
 
-    newMembers.forEach((uid) => {
-      const sockets = userSockets.get(uid);
-      if (sockets) sockets.forEach((sid) => io.to(sid).emit("add_proj", { projectId }));
-    });
+  await Promise.all([
+    invalidateTaskCaches({
+      taskId,
+      orgId: task.org_id,
+      projectId: task.project_id,
+      userIds: memberIds,
+    }),
+    reminderQueue.remove(`task_reminder_${taskId}`),
+  ]);
 
-    const createdTask = await prisma.task.findUnique({
-      where: { id: task.id },
-      include: { assignees: { include: { user: true } } },
-    });
-
-    const result = {
-      id: createdTask.id, name: createdTask.name, Description: createdTask.Description,
-      Status: createdTask.Status, priority: createdTask.priority, dueDate: createdTask.dueDate,
-      projectId: createdTask.project_id, orgId: createdTask.org_id,
-      assignees: createdTask.assignees.map((a) => a.user),
-    };
-
-    // console.log(result);
-    
-
-    io.to(`project_${projectId}`).emit("add_task", { task: result });
-    io.to(`project_${projectId}`).emit("add task", { memberIds });
-
-    await invalidateTaskCaches({ projectId, orgId });
-
-    auditService.log({
-      orgId, proj_id: projectId, userId,
-      action: A.CREATED, resourceType: RT.TASK, resourceId: result.id,
-      newValue: { name: result.name, Status: result.Status, priority: result.priority, dueDate: result.dueDate, assignees: result.assignees.map((u) => ({ id: u.id, name: u.name })) },
-      metadata: meta(req),
-    });
-    const REMINDER_OFFSET = 60 * 60 * 1000;
-    const dueDate = new Date(task.dueDate);
-    const delay = dueDate.getTime() - Date.now() - REMINDER_OFFSET;
-    const taskId = task.id;
-    await reminderQueue.add(
-      "task_reminder",
-      { taskId },
-      {
-        delay: Math.max(0, delay),
-        jobId: `task_reminder_${taskId}`,
-      }
-    );
-    return res.status(202).json({ task: result });
-  } catch (error) {
-    console.error("AddTask:", error.message);
-    return res.status(500).json({ message: error.message });
-  }
-};
-
-export const DeleteTask = async (req, res) => {
-  const tid = req.body.id;
-  const userId = req.user.id;
   const io = getIO();
+  io.to(`project_${task.project_id}`).emit("task_deleted", {
+    taskId,
+    memberIds,
+  });
+  io.to(`task_${taskId}`).emit("deleteTask", { pid: task.project_id });
 
-  try {
-    const [memberIds, oldTask] = await Promise.all([
-      prisma.task_assignee.findMany({ where: { task_id: tid }, select: { user_id: true } }),
-      prisma.task.findUnique({
-        where: { id: tid },
-        select: { id: true, name: true, Status: true, priority: true, dueDate: true, project_id: true, org_id: true },
-      }),
-    ]);
+  return res.status(200).json({ message: "Task deleted successfully" });
+});
 
-    if (!oldTask) {
-      return res.status(404).json({
-        message: "Task not found.",
-      });
-    }
-    
-    const task = await prisma.task.delete({ where: { id: tid } });
+/**
+ * POST /proj/task/:id/removemember
+ * Admin/manager only. Delete assignment atomically and preserve the project
+ * membership; a user can still be a project member without task assignment.
+ */
+export const RemoveMemeber = asyncHandler(async (req, res) => {
+  const taskId = parseId(req.params.id, "task ID");
+  const memberId = parseId(req.body?.user_id, "user ID");
+  const access = await authorizeTask(req, taskId);
+  requireRole(access.role, "manager");
 
-    io.to(`project_${task.project_id}`).emit("task_deleted", { taskId: tid, memberIds });
-    io.to(`task_${tid}`).emit("deleteTask", { pid: task.project_id });
-
-    await invalidateTaskCaches({ taskId: tid, projectId: oldTask.project_id, orgId: oldTask.org_id });
-
-    auditService.log({
-      orgId: oldTask.org_id, proj_id: oldTask.project_id, userId,
-      action: A.DELETED, resourceType: RT.TASK, resourceId: tid,
-      oldValue: { name: oldTask.name, Status: oldTask.Status, priority: oldTask.priority, dueDate: oldTask.dueDate },
-      metadata: meta(req),
-    });
-
-    return res.status(202).json({ message: "deleted task" });
-  } catch (error) {
-    console.error("DeleteTask:", error.message);
-    return res.status(500).json({ message: error.message });
-  }
-};
-
-export const RemoveMemeber = async (req, res) => {
-  const id = Number(req.params.id);
-  const { user_id } = req.body;
-  const userId = req.user.id;
-  const io = getIO();
-
-  try {
-    const task = await prisma.task.findUnique({
-      where: { id: id },
-      include: {
-        assignees: {
-          include: {
-            user: {
-              select: {
-                id: true,
-                name: true,
-                email: true
-              }
-            }
-          }
-        },
-        project: {
-          select: {
-            name: true
-          }
-        }
-      }
-    });
-
-    if (!task) {
-      return res.status(404).json({
-        message: "Task not found.",
-      });
-    }
-
-    const removedUser = await prisma.task_assignee.findUnique({
-      where: { task_id_user_id: { task_id: id, user_id } },
-    });
-
-    if (!removedUser) {
-      return res.status(404).json({
-        message: "selected users are no longer part of the task.",
-      });
-    }
-    
-    const data = await prisma.task_assignee.delete({
-      where: { task_id_user_id: { task_id: id, user_id } },
-    });
-
-    await invalidateTaskCaches({ taskId: id, orgId: data.org_id });
-    await redis.del(`memberTasks:${data.proj_id}:${user_id}`);
-
-    const sockets = userSockets.get(user_id);
-
-    if (sockets) {
-      for (socketId of sockets) {
-        const socket = io.sockets.sockets.get(socketId);
-
-        if (!socket) continue;
-        socket.leave(`task_{id}`);
-      }
-    }
-    io.to(`proj_${data.proj_id}`).emit("removed member", { task_id: id, user_id });
-    io.to(`task_${id}`).emit("updateTask", task);
-    auditService.log({
-      orgId: data.org_id, proj_id: data.proj_id, userId,
-      action: A.UNASSIGNED, resourceType: RT.TASK, resourceId: id,
-      oldValue: { removedAssignee: removedUser },
-      metadata: { diff: { removed: [removedUser] }, ...meta(req) },
-    });
-
-    return res.status(202).json({ message: "deleted Successfully" });
-  } catch (error) {
-    console.error("RemoveMemeber:", error.message);
-    return res.status(500).json({ message: error.message });
-  }
-};
-
-export const addmember = async (req, res) => {
-  const id = Number(req.params.id);
-  let { users, org_id } = req.body;
-  const userId = req.user.id;
-  const io = getIO();
-  // console.log(org_id);
-  try {
-    if (!users) return res.status(400).json({ message: "users is required" });
-    users = Array.isArray(users) ? users : [users];
-    if (!users.length) return res.status(400).json({ message: "users array cannot be empty" });
-    if (users.some((u) => !u.receiver_id)) return res.status(400).json({ message: "Invalid user format" });
-
-    const task = await prisma.task.findUnique({ where: { id } });
-    if (!task) return res.status(404).json({ message: "Task not found" });
-
-    const prevAssignees = await prisma.task_assignee.findMany({
-      where: { task_id: id }, include: { user: { select: { id: true, name: true } } },
-    });
-    const oldAssigneeList = prevAssignees.map((a) => a.user);
-    const userIds = users.map(u => u.receiver_id);
-
-    const validMembers = await prisma.org_member.findMany({
+  const [task, assignment] = await Promise.all([
+    prisma.task.findUnique({
+      where: { id: taskId },
+      select: taskSelect,
+    }),
+    prisma.task_assignee.findUnique({
       where: {
-        org_id: task.org_id,
-        member_id: {
-          in: userIds,
-        },
+        task_id_user_id: { task_id: taskId, user_id: memberId },
       },
       select: {
-        member_id: true,
+        id: true,
+        user_id: true,
+        org_id: true,
+        proj_id: true,
+      },
+    }),
+  ]);
+
+  if (!task) throw new AppError("Task not found", 404, "TASK_NOT_FOUND");
+  if (!assignment) {
+    throw new AppError(
+      "User is not assigned to this task",
+      404,
+      "ASSIGNMENT_NOT_FOUND",
+    );
+  }
+
+  await prisma.$transaction(async (tx) => {
+    await tx.auditLog.create({
+      data: {
+        orgId: task.org_id,
+        proj_id: task.project_id,
+        userId: req.user.id,
+        action: ACTION.UNASSIGNED,
+        resourceType: RESOURCE.TASK,
+        resourceId: String(taskId),
+        oldValue: { removedAssignee: memberId },
+        metadata: meta(req),
       },
     });
 
-    if (validMembers.length !== userIds.length) {
-      return res.status(404).json({
-        message: "One or more selected users are no longer part of the organization.",
-      });
-    }
+    await tx.task_assignee.delete({
+      where: {
+        task_id_user_id: { task_id: taskId, user_id: memberId },
+      },
+    });
+  });
 
-    await prisma.task_assignee.createMany({
-      data: users.map((u) => ({ task_id: id, user_id: u.receiver_id, proj_id: task.project_id, org_id: task.org_id })),
+  await invalidateTaskCaches({
+    taskId,
+    orgId: task.org_id,
+    projectId: task.project_id,
+    userIds: [memberId],
+  });
+
+  const io = getIO();
+  const userSocketData = userSockets.get(memberId);
+  if (userSocketData) {
+    const socketIds = userSocketData.sockets ?? userSocketData;
+    for (const socketId of socketIds) {
+      const socket = io.sockets.sockets.get(socketId);
+      socket?.leave(`task_${taskId}`);
+    }
+  }
+
+  io.to(`project_${task.project_id}`).emit("removed member", {
+    task_id: taskId,
+    user_id: memberId,
+  });
+
+  // Send an update without leaking unneeded fields.
+  io.to(`task_${taskId}`).emit("updateTask", {
+    id: task.id,
+    projectId: task.project_id,
+  });
+
+  return res.status(200).json({ message: "Assignee removed successfully" });
+});
+
+/**
+ * POST /proj/task/:id/addmember
+ */
+export const addmember = asyncHandler(async (req, res) => {
+  const taskId = parseId(req.params.id, "task ID");
+  const access = await authorizeTask(req, taskId);
+  requireRole(access.role, "manager");
+
+  let users = req.body?.users;
+  if (!users) {
+    throw new AppError("users is required", 400, "USERS_REQUIRED");
+  }
+
+  users = Array.isArray(users) ? users : [users];
+
+  const userIds = uniquePositiveIds(
+    users.map((user) => user?.receiver_id),
+    "users.receiver_id",
+  );
+
+  if (userIds.length === 0) {
+    throw new AppError("users array cannot be empty", 400, "EMPTY_USERS");
+  }
+
+  const task = await prisma.task.findUnique({
+    where: { id: taskId },
+    select: taskSelect,
+  });
+
+  if (!task) {
+    throw new AppError("Task not found", 404, "TASK_NOT_FOUND");
+  }
+
+  const validMembers = await prisma.org_member.findMany({
+    where: {
+      org_id: task.org_id,
+      member_id: { in: userIds },
+    },
+    select: { member_id: true },
+  });
+
+  if (validMembers.length !== userIds.length) {
+    throw new AppError(
+      "Every assignee must be a member of this organization",
+      400,
+      "INVALID_ASSIGNEE",
+    );
+  }
+
+  const oldAssigneeRows = await prisma.task_assignee.findMany({
+    where: { task_id: taskId },
+    select: { user: { select: { id: true, name: true, email: true } } },
+  });
+
+  const oldAssignees = oldAssigneeRows.map((row) => row.user);
+
+  await prisma.$transaction(async (tx) => {
+    await tx.proj_member.createMany({
+      data: userIds.map((userId) => ({
+        proj_id: task.project_id,
+        org_id: task.org_id,
+        member_id: userId,
+        role: "member",
+      })),
       skipDuplicates: true,
     });
 
-    await Promise.all(users.map(async (u) => {
-      const exists = await prisma.proj_member.findUnique({
-        where: { proj_id_member_id: { proj_id: task.project_id, member_id: u.receiver_id } },
-      });
-      if (!exists) {
-        await prisma.proj_member.create({
-          data: { proj_id: task.project_id, member_id: u.receiver_id, org_id, role: "member" },
-        });
-        io.to(`org_member_${task.org_id}`).emit("project_created", { proj_id: task.project_id });
-      }
-    }));
-    const updated = await prisma.task.findUnique({
-      where: { id: id },
-      include: {
-        assignees: {
-          include: {
-            user: {
-              select: {
-                id: true,
-                name: true,
-                email: true
-              }
-            }
-          }
-        },
-        project: {
-          select: {
-            name: true
-          }
-        }
-      }
+    await tx.task_assignee.createMany({
+      data: userIds.map((userId) => ({
+        task_id: taskId,
+        user_id: userId,
+        proj_id: task.project_id,
+        org_id: task.org_id,
+      })),
+      skipDuplicates: true,
     });
-    const newUsers = await prisma.user.findMany({
-      where: { id: { in: users.map((u) => u.receiver_id) } },
+  });
+
+  const [allAssignees, allUsers] = await Promise.all([
+    prisma.task_assignee.findMany({
+      where: { task_id: taskId },
+      select: { user: { select: { id: true, name: true, email: true } } },
+    }),
+    prisma.user.findMany({
+      where: { id: { in: userIds } },
       select: { id: true, email: true, name: true },
-    });
+    }),
+  ]);
 
-    io.to(`proj_${task.project_id}`).emit("member_added", { members: newUsers });
-    io.to(`proj_${task.project_id}`).emit("Add member", newUsers.map((u) => ({ id: u.id })));
-    io.to(`task_${id}`).emit("updateTask", updated);
+  const assigneeList = allAssignees.map((row) => row.user);
 
-    await invalidateTaskCaches({ taskId: id, orgId: task.org_id });
-    await Promise.all(
-      users.map((u) => redis.del(`memberTasks:${task.project_id}:${u.receiver_id}`))
+  await Promise.all([
+    invalidateTaskCaches({
+      taskId,
+      orgId: task.org_id,
+      projectId: task.project_id,
+      userIds,
+    }),
+    logAudit({
+      orgId: task.org_id,
+      proj_id: task.project_id,
+      userId: req.user.id,
+      action: ACTION.ASSIGNED,
+      resourceType: RESOURCE.TASK,
+      resourceId: String(taskId),
+      oldValue: { assignees: oldAssignees },
+      newValue: { assignees: assigneeList },
+      metadata: {
+        diff: diffAssignees(oldAssignees, assigneeList),
+        ...meta(req),
+      },
+    }),
+  ]);
+
+  const io = getIO();
+  io.to(`project_${task.project_id}`).emit("member_added", {
+    members: allUsers,
+  });
+  io.to(`project_${task.project_id}`).emit(
+    "Add member",
+    allUsers.map((user) => ({ id: user.id })),
+  );
+  io.to(`task_${taskId}`).emit("updateTask", {
+    ...taskResponse(task, assigneeList),
+  });
+
+  return res.status(200).json({
+    result: { taskId, members: allUsers },
+  });
+});
+
+/**
+ * POST /proj/task/update
+ *
+ * An assigned member may submit { data: { id, Status } }.
+ * Admin/manager may additionally update name, description, priority, dueDate.
+ * Never trust a client-supplied role or org/project ID.
+ */
+export const UpdateTask = asyncHandler(async (req, res) => {
+  const input = req.body?.data;
+
+  if (!input || typeof input !== "object") {
+    throw new AppError("Task data is required", 400, "TASK_DATA_REQUIRED");
+  }
+
+  const taskId = parseId(input.id, "task ID");
+  const access = await authorizeTask(req, taskId);
+
+  const allowedFields =
+    access.role === "admin" || access.role === "manager"
+      ? new Set(["id", "name", "Description", "Status", "priority", "dueDate"])
+      : new Set(["id", "Status"]);
+
+  const forbiddenFields = Object.keys(input).filter(
+    (key) => !allowedFields.has(key),
+  );
+
+  if (forbiddenFields.length) {
+    throw new AppError(
+      "Members can only update task status",
+      403,
+      "TASK_FIELD_UPDATE_DENIED",
     );
+  }
 
-    const assigneeDiff = diffAssignees(
-      oldAssigneeList,
-      [...oldAssigneeList, ...newUsers.map((u) => ({ id: u.id, name: u.name }))],
-    );
+  const updateData = {};
 
-    if (assigneeDiff.added.length > 0) {
-      auditService.log({
-        orgId: task.org_id, proj_id: task.project_id, userId,
-        action: A.ASSIGNED, resourceType: RT.TASK, resourceId: id,
-        oldValue: { assignees: oldAssigneeList },
-        newValue: { assignees: newUsers },
-        metadata: { diff: assigneeDiff, ...meta(req) },
-      });
+  if ("Status" in input) {
+    if (typeof input.Status !== "string" || !input.Status.trim()) {
+      throw new AppError("Invalid task status", 400, "INVALID_STATUS");
     }
 
-    return res.status(201).json({ result: { taskId: id, members: newUsers } });
-  } catch (error) {
-    console.error("addmember:", error.message);
-    return res.status(500).json({ message: "Internal server error" });
+    updateData.Status = input.Status.trim();
   }
-};
 
-export const UpdateTask = async (req, res) => {
-  const { data } = req.body;
-  const userId = req.user.id;
-
-  try {
-    const oldTask = await prisma.task.findUnique({
-      where: { id: Number(data.id) },
-      select: { id: true, name: true, Description: true, Status: true, priority: true, dueDate: true, project_id: true, org_id: true },
-    });
-    if (!oldTask) return res.status(404).json({ message: "Task not found" });
-
-    const updated = await prisma.task.update({
-      where: { id: Number(data.id) },
-      data: { name: data.name, Description: data.Description, Status: data.Status, priority: data.priority, dueDate: new Date(data.dueDate) },
-      select: { id: true, name: true, Description: true, Status: true, priority: true, dueDate: true },
-    });
-
-    const diff = diffObjects(oldTask, updated, ["id", "project_id", "org_id"]);
-
-    const changedKeys = Object.keys(diff);
-    let action = A.UPDATED;
-    if (changedKeys.length === 1 && changedKeys[0] === "Status") action = A.STATUS_CHANGED;
-    if (changedKeys.length === 1 && changedKeys[0] === "priority") action = A.PRIORITY_CHANGED;
-
-    auditService.log({
-      orgId: oldTask.org_id, proj_id: oldTask.project_id, userId,
-      action, resourceType: RT.TASK, resourceId: data.id,
-      oldValue: { name: oldTask.name, Description: oldTask.Description, Status: oldTask.Status, priority: oldTask.priority, dueDate: oldTask.dueDate },
-      newValue: { name: updated.name, Description: updated.Description, Status: updated.Status, priority: updated.priority, dueDate: updated.dueDate },
-      metadata: { diff, ...meta(req) },
-    });
-
-    await invalidateTaskCaches({ taskId: updated.id, orgId: oldTask.org_id });
-
-    await reminderQueue.remove(`task_reminder_${updated.id}`);
-    const REMINDER_OFFSET = 60 * 60 * 1000;
-    const dueDate = new Date(updated.dueDate);
-    const delay = dueDate.getTime() - Date.now() - REMINDER_OFFSET;
-    const taskId = updated.id;
-    await reminderQueue.add(
-      "task_reminder",
-      { taskId },
-      {
-        delay: Math.max(0, delay),
-        jobId: `task_reminder_${taskId}`,
+  if (access.role === "admin" || access.role === "manager") {
+    if ("name" in input) {
+      if (typeof input.name !== "string" || !input.name.trim()) {
+        throw new AppError("Task name is required", 400, "INVALID_TASK_NAME");
       }
-    );
-    return res.status(202).json({ message: "successfully updated" });
-  } catch (error) {
-    console.error("UpdateTask:", error.message);
-    return res.status(500).json({ message: error.message });
-  }
-};
+      updateData.name = input.name.trim();
+    }
 
-export const StatsData = async (req, res) => {
-  const org_id = Number(req.params.id);
-  const user_id = Number(req.user.id);
-  const cacheKey = `taskStats:${org_id}:${user_id}`;
+    if ("Description" in input) {
+      if (typeof input.Description !== "string") {
+        throw new AppError(
+          "Task Description must be text",
+          400,
+          "INVALID_DESCRIPTION",
+        );
+      }
+      updateData.Description = input.Description.trim();
+    }
+
+    if ("priority" in input) {
+      if (typeof input.priority !== "string" || !input.priority.trim()) {
+        throw new AppError("Invalid priority", 400, "INVALID_PRIORITY");
+      }
+      updateData.priority = input.priority.trim();
+    }
+
+    if ("dueDate" in input) {
+      const dueDate = new Date(input.dueDate);
+      if (!input.dueDate || Number.isNaN(dueDate.getTime())) {
+        throw new AppError("Invalid due date", 400, "INVALID_DUE_DATE");
+      }
+      updateData.dueDate = dueDate;
+    }
+  }
+
+  if (Object.keys(updateData).length === 0) {
+    throw new AppError("No editable fields provided", 400, "NO_UPDATE_FIELDS");
+  }
+
+  const oldTask = await prisma.task.findUnique({
+    where: { id: taskId },
+    select: taskSelect,
+  });
+
+  if (!oldTask) throw new AppError("Task not found", 404, "TASK_NOT_FOUND");
+
+  const updated = await prisma.task.update({
+    where: { id: taskId },
+    data: updateData,
+    select: taskSelect,
+  });
+
+  const diff = diffObjects(oldTask, updated, [
+    "id",
+    "project_id",
+    "org_id",
+    "createdAt",
+  ]);
+
+  const changedKeys = Object.keys(diff);
+  let action = ACTION.UPDATED;
+
+  if (changedKeys.length === 1 && changedKeys[0] === "Status") {
+    action = ACTION.STATUS_CHANGED;
+  } else if (changedKeys.length === 1 && changedKeys[0] === "priority") {
+    action = ACTION.PRIORITY_CHANGED;
+  }
+
+  await Promise.all([
+    invalidateTaskCaches({
+      taskId,
+      orgId: oldTask.org_id,
+      projectId: oldTask.project_id,
+    }),
+    logAudit({
+      orgId: oldTask.org_id,
+      proj_id: oldTask.project_id,
+      userId: req.user.id,
+      action,
+      resourceType: RESOURCE.TASK,
+      resourceId: String(taskId),
+      oldValue: {
+        name: oldTask.name,
+        Description: oldTask.Description,
+        Status: oldTask.Status,
+        priority: oldTask.priority,
+        dueDate: oldTask.dueDate,
+      },
+      newValue: {
+        name: updated.name,
+        Description: updated.Description,
+        Status: updated.Status,
+        priority: updated.priority,
+        dueDate: updated.dueDate,
+      },
+      metadata: { diff, ...meta(req) },
+    }),
+  ]);
+
+  if (updated.dueDate.getTime() !== oldTask.dueDate.getTime()) {
+    await scheduleReminder(taskId, updated.dueDate);
+  }
+
+  emitTaskUpdate(updated.project_id, taskId, taskResponse(updated));
+
+  return res.status(200).json({
+    message: "Task updated successfully",
+    task: taskResponse(updated),
+  });
+});
+
+/**
+ * GET /proj/task/stats/:id
+ * In this route, :id is org_id (not project_id).
+ */
+export const StatsData = asyncHandler(async (req, res) => {
+  const orgId = parseId(req.params.id, "org ID");
+  const userId = req.user.id;
   const startedAt = perfNow();
   const stages = {};
 
-  try {
-    let stageStartedAt = perfNow();
-    const cached = await redis.get(cacheKey);
-    stages.redisGetMs = elapsedMs(stageStartedAt);
+  let stageStartedAt = perfNow();
+  const version = await getOrgDataVersion(orgId);
+  const cacheKey = `taskStats:${orgId}:${userId}:v${version}`;
+  const cached = await redis.get(cacheKey);
+  stages.redisGetMs = elapsedMs(stageStartedAt);
 
-    if (cached) {
-      logPerformance({
-        req,
-        endpoint: "GET /proj/task/stats/:id",
-        statusCode: 200,
-        startedAt,
-        stages,
-        extra: { cacheHit: true },
-      });
-      return res.status(200).json(JSON.parse(cached));
-    }
+  if (cached) {
+    logPerformance({
+      req,
+      endpoint: "GET /proj/task/stats/:id",
+      statusCode: 200,
+      startedAt,
+      stages,
+      extra: { cacheHit: true },
+    });
+    return res.status(200).json(JSON.parse(cached));
+  }
 
-    stageStartedAt = perfNow();
-    const [orgMember, projectMemberships] = await Promise.all([
-      prisma.org_member.findUnique({
-        where: {
-          member_id_org_id: {
-            org_id: org_id,
-            member_id: user_id,
-          },
-        },
-        select: { role: true },
-      }),
+  stageStartedAt = perfNow();
 
-      prisma.proj_member.findMany({
-        where: {
-          org_id: org_id,
-          member_id: user_id
-        },
-        select: {
-          proj_id: true,
-          role: true,
-        },
-      }),
-    ]);
-    stages.membershipQueriesMs = elapsedMs(stageStartedAt);
+  // Authorization happens before any cached organization data is returned.
+  const orgAccess = await getOrganizationAccess(userId, orgId);
 
-    const isOrgAdmin = orgMember?.role === "admin";
+  const projectMemberships = await prisma.proj_member.findMany({
+    where: { org_id: orgId, member_id: userId },
+    select: { proj_id: true, role: true },
+  });
 
-    const managedProjectIds = projectMemberships
-      .filter((p) => p.role === "manager")
-      .map((p) => p.proj_id);
+  stages.membershipQueriesMs = elapsedMs(stageStartedAt);
 
-    const baseTaskFilter = { org_id };
+  const isOrgAdmin = orgAccess.isOwner || orgAccess.role === "admin";
+  const managedProjectIds = projectMemberships
+    .filter((membership) => membership.role === "manager")
+    .map((membership) => membership.proj_id);
 
-    const assignedFilter = {
-      org_id,
-      assignees: { some: { user_id } },
-    };
+  const assignedFilter = {
+    org_id: orgId,
+    assignees: { some: { user_id: userId } },
+  };
 
-    const managedFilter =
-      managedProjectIds.length > 0
-        ? {
-          org_id,
-          project_id: { in: managedProjectIds },
-        }
-        : null;
+  const taskSelectStats = {
+    id: true,
+    name: true,
+    Status: true,
+    dueDate: true,
+  };
 
-    const mergeTasks = (arr1, arr2) => {
-      const map = new Map();
-      [...arr1, ...(arr2 || [])].forEach((t) => {
-        map.set(t.id, t);
-      });
-      return Array.from(map.values());
-    };
+  const getTasks = (extraWhere, orderBy) => {
+    let visibilityWhere;
 
-    const getTasks = async (extraWhere, orderBy) => {
-      if (isOrgAdmin) {
-        return prisma.task.findMany({
-          where: {
-            ...baseTaskFilter,
-            ...extraWhere,
-          },
-          orderBy,
-          take: 7,
-          select: {
-            id: true,
-            name: true,
-            Status: true,
-            dueDate: true,
-          },
-        });
+    if (isOrgAdmin) {
+      visibilityWhere = { org_id: orgId };
+    } else {
+      const visibility = [
+        { assignees: { some: { user_id: userId } } },
+      ];
+
+      if (managedProjectIds.length) {
+        visibility.push({ project_id: { in: managedProjectIds } });
       }
 
-      const [assignedTasks, managedTasks] = await Promise.all([
-        prisma.task.findMany({
-          where: {
-            ...assignedFilter,
-            ...extraWhere,
-          },
-          orderBy,
-          take: 7,
-          select: {
-            id: true,
-            name: true,
-            Status: true,
-            dueDate: true,
-          },
-        }),
+      visibilityWhere = {
+        org_id: orgId,
+        OR: visibility,
+      };
+    }
 
-        managedFilter
-          ? prisma.task.findMany({
-            where: {
-              ...managedFilter,
-              ...extraWhere,
-            },
-            orderBy,
-            take: 7,
-            select: {
-              id: true,
-              name: true,
-              Status: true,
-              dueDate: true,
-            },
-          })
-          : [],
-      ]);
+    return prisma.task.findMany({
+      where: { ...visibilityWhere, ...extraWhere },
+      orderBy,
+      take: 7,
+      select: taskSelectStats,
+    });
+  };
 
-      return mergeTasks(assignedTasks, managedTasks).slice(0, 7);
-    };
+  stageStartedAt = perfNow();
 
-    stageStartedAt = perfNow();
-    const [myTasks, overdueTasks, inProgressTasks] = await Promise.all([
-      getTasks(
-        { Status: { not: "Done" } },
-        [{ dueDate: "asc" }, { createdAt: "desc" }]
-      ),
-
-      getTasks(
-        {
-          Status: { not: "Done" },
-          dueDate: { lt: new Date() },
-        },
-        { dueDate: "asc" }
-      ),
-
-      getTasks(
-        { Status: "In Progress" },
-        { dueDate: "asc" }
-      ),
-    ]);
-    stages.taskListQueriesMs = elapsedMs(stageStartedAt);
-
-    stageStartedAt = perfNow();
-    const Data = await prisma.proj_member.findMany({
+  const now = new Date();
+  const [myTasks, overdueTasks, inProgressTasks, projectRows] = await Promise.all([
+    getTasks(
+      { Status: { not: "done" } },
+      [{ dueDate: "asc" }, { createdAt: "desc" }],
+    ),
+    getTasks(
+      {
+        Status: { not: "done" },
+        dueDate: { lt: now },
+      },
+      { dueDate: "asc" },
+    ),
+    getTasks({ Status: "inprogress" }, { dueDate: "asc" }),
+    prisma.proj_member.findMany({
+      where: { org_id: orgId, member_id: userId },
       take: 8,
-      where: {
-        org_id: org_id,
-        member_id: user_id
-      },
-      orderBy: {
-        project: {
-          createdAt: "desc"
-        }
-      },
-      include: {
+      orderBy: { project: { createdAt: "desc" } },
+      select: {
+        role: true,
         project: {
           select: {
             name: true,
@@ -784,91 +1105,76 @@ export const StatsData = async (req, res) => {
             status: true,
             priority: true,
             endDate: true,
-            member: {
-              select: {
-                name: true
-              }
-            }
-          }
-        }
-      }
-    });
-    stages.projectSummaryQueryMs = elapsedMs(stageStartedAt);
-
-    const projData = Data.map((p) => {
-      return {
-        name: p.project.name,
-        role: p.role,
-        Description: p.project.Description,
-        status: p.project.status,
-        priority: p.project.priority,
-        endDate: p.project.endDate,
-        username: p.project.member?.name
-      }
-    });
-
-    const statsResult = {
-      tasks: {
-        my: myTasks,
-        overdue: overdueTasks,
-        inProgress: inProgressTasks,
+            member: { select: { name: true } },
+          },
+        },
       },
-      projData
-    };
+    }),
+  ]);
 
-    stageStartedAt = perfNow();
-    await redis.set(cacheKey, JSON.stringify(statsResult), "EX", 30);
-    stages.redisSetMs = elapsedMs(stageStartedAt);
+  stages.dashboardQueriesMs = elapsedMs(stageStartedAt);
 
-    logPerformance({
-      req,
-      endpoint: "GET /proj/task/stats/:id",
-      statusCode: 200,
-      startedAt,
-      stages,
-      extra: { cacheHit: false },
-    });
+  const projData = projectRows.map((row) => ({
+    name: row.project.name,
+    role: row.role,
+    Description: row.project.Description,
+    status: row.project.status,
+    priority: row.project.priority,
+    endDate: row.project.endDate,
+    username: row.project.member?.name ?? null,
+  }));
 
-    return res.status(200).json(statsResult);
-  } catch (error) {
-    logPerformance({
-      req,
-      endpoint: "GET /proj/task/stats/:id",
-      statusCode: 500,
-      startedAt,
-      stages,
-      extra: { cacheHit: false },
-    });
-    console.log("StatsData error:", error.message);
-    return res.status(500).json({ message: error.message });
-  }
-};
+  const result = {
+    tasks: {
+      my: myTasks,
+      overdue: overdueTasks,
+      inProgress: inProgressTasks,
+    },
+    projData,
+  };
 
-export const getTaskAssignees = async (req, res) => {
-  const taskId = Number(req.params.id);
+  stageStartedAt = perfNow();
+  await redis.set(cacheKey, JSON.stringify(result), "EX", 30);
+  stages.redisSetMs = elapsedMs(stageStartedAt);
+
+  logPerformance({
+    req,
+    endpoint: "GET /proj/task/stats/:id",
+    statusCode: 200,
+    startedAt,
+    stages,
+    extra: { cacheHit: false },
+  });
+
+  return res.status(200).json(result);
+});
+
+/**
+ * GET /proj/task/:id/assignees
+ */
+export const getTaskAssignees = asyncHandler(async (req, res) => {
+  const taskId = parseId(req.params.id, "task ID");
+  await authorizeTask(req, taskId);
+
   const cacheKey = `taskAssignees:${taskId}`;
+  const cached = await redis.get(cacheKey);
 
-  try {
-    const cached = await redis.get(cacheKey);
-    if (cached) {
-      return res.status(202).json({ users: JSON.parse(cached) });
-    }
-
-    const assignees = await prisma.task_assignee.findMany({
-      where: { task_id: taskId },
-      select: {
-        user: {
-          select: { id: true, name: true, email: true }
-        }
-      }
-    });
-
-    const users = assignees.map(a => a.user);
-    await redis.set(cacheKey, JSON.stringify(users), "EX", 60);
-
-    res.status(202).json({ users });
-
-  } catch (err) {
-    res.status(500).json({ message: err.message });
+  if (cached) {
+    return res.status(200).json({ users: JSON.parse(cached) });
   }
-};
+
+  const rows = await prisma.task_assignee.findMany({
+    where: { task_id: taskId },
+    select: {
+      user: {
+        select: { id: true, name: true, email: true },
+      },
+    },
+  });
+
+  const users = rows.map((row) => row.user);
+
+  await redis.set(cacheKey, JSON.stringify(users), "EX", 60);
+
+  return res.status(200).json({ users });
+});

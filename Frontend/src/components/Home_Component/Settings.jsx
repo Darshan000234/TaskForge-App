@@ -114,7 +114,7 @@ const Settings = ({ isOpen, onClose }) => {
 
   const handleSignOut = async () => {
     try {
-      await api.get("/user/logout");
+      await api.post("/user/logout");
       clearAccessToken();
       toast.success("Signed out");
       navigate("/Signup_login", { replace: true });

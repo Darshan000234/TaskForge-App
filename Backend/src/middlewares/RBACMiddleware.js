@@ -1,97 +1,289 @@
-import prisma from '../config/prisma.js';
 
-export const OrgcheckRole = () => {
-    return async (req, res, next) => {
-        const userId = req.user.id;
-        const org_id = Number(req.body?.org_id || req.body?.org?.id || req.params?.org_id || req.body?.orgId );
-        if (!org_id || isNaN(org_id)) {
-            return res.status(400).json({ message: "Invalid org_id" });
-        }
-        
-        const membership = await prisma.org_member.findFirst({
-            where: {
-                member_id: userId, 
-                org_id: org_id
-            }
-        });
-        
-        if (!membership || membership.role !== 'admin') {
-            return res.status(403).json({ message: "Forbidden" });
-        }
+import prisma from "../config/prisma.js";
+import { AppError } from "../utils/AppError.js";
+import { asyncHandler } from "./asyncHandler.js";
 
-        next();
-    };
+const parseId = (value) => {
+  if (
+    value === undefined ||
+    value === null ||
+    value === ""
+  ) {
+    return null;
+  }
+
+  const id = Number(value);
+
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
 };
 
-export const ProjCheckRole = () => {
-    return async (req, res, next) => {
-        const userId = req.user.id;
-        const proj_id = Number(req.body?.proj_id);
+const getId = (...values) => {
+  for (const value of values) {
+    const id = parseId(value);
+    if (id !== null) return id;
+  }
 
-        
-        const membership = await prisma.proj_member.findFirst({
-            where: {
-                member_id: userId,
-                proj_id: proj_id
-            }
-        });
+  return null;
+};
 
-        if (!membership || membership.role === 'member') {
-            return res.status(403).json({ message: "Forbidden" });
-        }
+const normalizeRole = (role) =>
+  String(role || "").trim().toLowerCase();
 
-        next();
-    }
+export async function getOrganizationAccess(userId, orgId) {
+  const org = await prisma.org.findUnique({
+    where: { id: orgId },
+    select: {
+      id: true,
+      userId: true,
+    },
+  });
+
+  if (!org) {
+    throw new AppError("Organization not found", 404, "ORG_NOT_FOUND");
+  }
+
+  if (org.userId === userId) {
+    return {
+      orgId,
+      isOwner: true,
+      role: "admin",
+      membership: null,
+    };
+  }
+
+  const membership = await prisma.org_member.findUnique({
+    where: {
+      member_id_org_id: {
+        member_id: userId,
+        org_id: orgId,
+      },
+    },
+    select: {
+      id: true,
+      role: true,
+    },
+  });
+
+  if (!membership) {
+    throw new AppError("Forbidden", 403, "ORG_ACCESS_DENIED");
+  }
+
+  return {
+    orgId,
+    isOwner: false,
+    role: normalizeRole(membership.role),
+    membership,
+  };
 }
 
-export const TaskCheckRole = () => {
-  return async (req, res, next) => {
-    try {
-      const user_id = req.user.id;
-      const task_id = Number(req.params.id);
+// Backend/src/middlewares/RBACMiddleware.js
 
-      const task = await prisma.task.findUnique({
-        where: { id: task_id },
-        select: { project_id: true },
-      });
+export async function getProjectAccess(userId, projectId) {
+  const project = await prisma.project.findUnique({
+    where: { id: projectId },
+    select: {
+      id: true,
+      org_id: true,
+    },
+  });
 
-      if (!task) {
-        return res.status(404).json({ message: "Task not found" });
-      }
+  if (!project) {
+    throw new AppError("Project not found", 404, "PROJECT_NOT_FOUND");
+  }
 
-      const projMember = await prisma.proj_member.findUnique({
-        where: {
-          proj_id_member_id: {
-            proj_id: task.project_id,
-            member_id: user_id,
-          },
-        },
-      });
+  const orgAccess = await getOrganizationAccess(userId, project.org_id);
 
-      if (!projMember) {
-        return res.status(403).json({ message: "Forbidden" });
-      }
+  // The owner and organization admin can access every project.
+  if (orgAccess.isOwner || orgAccess.role === "admin") {
+    return {
+      projectId: project.id,
+      orgId: project.org_id,
+      role: "admin",
+      isOwner: orgAccess.isOwner,
+    };
+  }
 
-      if (projMember.role === "admin" || projMember.role === "manager") {
-        return next();
-      }
+  // Other users must have membership in this specific project.
+  const projectMembership = await prisma.proj_member.findUnique({
+    where: {
+      proj_id_member_id: {
+        proj_id: project.id,
+        member_id: userId,
+      },
+    },
+    select: {
+      id: true,
+      role: true,
+    },
+  });
 
+  if (!projectMembership) {
+    throw new AppError("Forbidden", 403, "PROJECT_ACCESS_DENIED");
+  }
+
+  return {
+    projectId: project.id,
+    orgId: project.org_id,
+    role: String(projectMembership.role).toLowerCase(),
+    isOwner: false,
+  };
+}
+
+const resolveOrgId = (req) =>
+  getId(
+    req.params.org_id,
+    req.params.orgId,
+    req.params.id,
+    req.body?.org_id,
+    req.body?.orgId,
+    req.body?.org?.id,
+    req.query?.org_id,
+    req.query?.orgId,
+  );
+
+const resolveProjectId = (req) =>
+  getId(
+    req.params.proj_id,
+    req.params.projectId,
+    req.params.id,
+    req.body?.proj_id,
+    req.body?.project_id,
+    req.body?.projectId,
+    req.body?.proj?.id,
+    req.query?.proj_id,
+    req.query?.project_id,
+  );
+
+const resolveTaskId = (req) =>
+  getId(
+    req.params.task_id,
+    req.params.taskId,
+    req.params.id,
+    req.body?.task_id,
+    req.body?.taskId,
+  );
+
+export const OrgAccess = () =>
+  asyncHandler(async (req, res, next) => {
+    const orgId = resolveOrgId(req);
+
+    if (!orgId) {
+      throw new AppError("Invalid org_id", 400, "INVALID_ORG_ID");
+    }
+
+    req.orgAccess = await getOrganizationAccess(req.user.id, orgId);
+    next();
+  });
+
+export const OrgRole = (requiredRole = "member") =>
+  asyncHandler(async (req, res, next) => {
+    const orgId = resolveOrgId(req);
+
+    if (!orgId) {
+      throw new AppError("Invalid org_id", 400, "INVALID_ORG_ID");
+    }
+
+    const access = await getOrganizationAccess(req.user.id, orgId);
+
+    const allowed =
+      access.role === "admin" ||
+      access.role === requiredRole ||
+      requiredRole === "member";
+
+    if (!allowed) {
+      throw new AppError("Forbidden", 403, "INSUFFICIENT_ORG_ROLE");
+    }
+
+    req.orgAccess = access;
+    next();
+  });
+
+
+export const ProjectRole = (requiredRole = "member") =>
+  asyncHandler(async (req, res, next) => {
+    const projectId = resolveProjectId(req);
+
+    if (!projectId) {
+      throw new AppError("Invalid project ID", 400, "INVALID_PROJECT_ID");
+    }
+
+    const access = await getProjectAccess(req.user.id, projectId);
+
+    const allowed =
+      access.role === "admin" ||
+      access.role === requiredRole ||
+      (
+        requiredRole === "member" &&
+        ["manager", "member"].includes(access.role)
+      );
+
+    if (!allowed) {
+      throw new AppError("Forbidden", 403, "INSUFFICIENT_PROJECT_ROLE");
+    }
+
+    req.projectAccess = access;
+    next();
+  });
+
+export const TaskRole = (requiredRole = "member") =>
+  asyncHandler(async (req, res, next) => {
+    const taskId = resolveTaskId(req);
+
+    if (!taskId) {
+      throw new AppError("Invalid task ID", 400, "INVALID_TASK_ID");
+    }
+
+    const task = await prisma.task.findUnique({
+      where: { id: taskId },
+      select: {
+        id: true,
+        project_id: true,
+        org_id: true,
+      },
+    });
+
+    if (!task) {
+      throw new AppError("Task not found", 404, "TASK_NOT_FOUND");
+    }
+
+    const access = await getProjectAccess(req.user.id, task.project_id);
+
+    if (access.orgId !== task.org_id) {
+      throw new AppError("Task scope mismatch", 403, "TASK_SCOPE_MISMATCH");
+    }
+
+    let allowed = access.role === "admin" || access.role === "manager";
+
+    if (requiredRole === "manager") {
+      allowed = access.role === "admin" || access.role === "manager";
+    } else if (!allowed) {
       const assignment = await prisma.task_assignee.findUnique({
         where: {
           task_id_user_id: {
-            task_id,
-            user_id,
+            task_id: task.id,
+            user_id: req.user.id,
           },
         },
+        select: { id: true },
       });
 
-      if (!assignment) {
-        return res.status(403).json({ message: "Forbidden" });
-      }
-
-      next();
-    } catch (error) {
-      return res.status(500).json({ message: error.message });
+      allowed = Boolean(assignment);
     }
-  };
-};
+
+    if (!allowed) {
+      throw new AppError("Forbidden", 403, "TASK_ACCESS_DENIED");
+    }
+
+    req.taskAccess = {
+      taskId: task.id,
+      projectId: task.project_id,
+      orgId: task.org_id,
+      role: access.role,
+    };
+
+    next();
+  });
+
+export const OrgcheckRole = () => OrgRole("admin");
+export const ProjCheckRole = () => ProjectRole("manager");
+export const TaskCheckRole = () => TaskRole("member");

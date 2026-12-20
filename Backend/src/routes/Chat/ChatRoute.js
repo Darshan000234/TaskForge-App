@@ -1,15 +1,32 @@
 import express from "express";
-import { MessageData, sentMessage } from "../../controllers/ChatController.js";
 import multer from "multer";
+import { MessageData, sentMessage } from "../../controllers/ChatController.js";
+import { TaskRole } from "../../middlewares/RBACMiddleware.js";
 import { chatLimiter, readLimiter } from "../../middlewares/RateLimiter.js";
-
-const storage = multer.memoryStorage();
-const upload = multer({ storage });
 
 const router = express.Router();
 
-router.get('/messageData/:id', readLimiter, MessageData);
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 10 * 1024 * 1024, // 10 MB
+    files: 1,
+  },
+});
 
-router.post('/message/sent', chatLimiter, upload.single("file"), sentMessage);
+router.get(
+  "/messageData/:id",
+  readLimiter,
+  TaskRole("member"),
+  MessageData,
+);
+
+// task_id is required in the multipart body; controller validates the real task.
+router.post(
+  "/message/sent",
+  chatLimiter,
+  upload.single("file"),
+  sentMessage,
+);
 
 export default router;

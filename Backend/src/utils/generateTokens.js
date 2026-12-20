@@ -1,139 +1,108 @@
-import jwt from 'jsonwebtoken';
-import { v4 as uuidv4 } from 'uuid';
-import crypto from 'crypto';
-import { redis } from '../config/redis.js';
-import { perfNow, elapsedMs, logPerformance } from './performance.js';
+// Backend/src/utils/generateTokens.js
 
-const ACCESS_EXPIRY = '15m';
+import jwt from "jsonwebtoken";
+import { v4 as uuidv4 } from "uuid";
+import crypto from "crypto";
+import { redis } from "../config/redis.js";
+import { refreshCookieOptions } from "./authCookies.js";
+import { AppError } from "./AppError.js";
+import { asyncHandler } from "../middlewares/asyncHandler.js";
+
+const ACCESS_EXPIRY = "15m";
 const REFRESH_EXPIRY = 7 * 24 * 60 * 60;
 
-export const generateAccessToken = (user) => {
-    return jwt.sign(
-        { id: user.id, email: user.email },
-        process.env.JWT_ACCESS_TOKEN,
-        { expiresIn: ACCESS_EXPIRY }
-    );
-};
+export const generateAccessToken = (user) =>
+  jwt.sign(
+    { id: user.id, email: user.email },
+    process.env.JWT_ACCESS_TOKEN,
+    { expiresIn: ACCESS_EXPIRY },
+  );
 
 export const generateRefreshToken = async (user) => {
-    const jti = uuidv4();
+  const jti = uuidv4();
 
-    const refreshToken = jwt.sign(
-        { id: user.id, email: user.email, jti },
-        process.env.JWT_REFRESH_TOKEN,
-        { expiresIn: '7d' }
+  const token = jwt.sign(
+    { id: user.id, email: user.email, jti },
+    process.env.JWT_REFRESH_TOKEN,
+    { expiresIn: "7d" },
+  );
+
+  const key = crypto.createHash("sha256").update(jti).digest("hex");
+
+  await redis.set(key, String(user.id), "EX", REFRESH_EXPIRY);
+
+  return token;
+};
+
+export const refreshToken = asyncHandler(async (req, res) => {
+  const token = req.cookies?.refreshToken;
+
+  if (!token) {
+    throw new AppError("Refresh token required", 401, "REFRESH_REQUIRED");
+  }
+
+  let decoded;
+
+  try {
+    decoded = jwt.verify(token, process.env.JWT_REFRESH_TOKEN);
+  } catch {
+    throw new AppError(
+      "Invalid or expired refresh token",
+      401,
+      "INVALID_REFRESH_TOKEN",
     );
+  }
 
-    const hash = crypto.createHash('sha256').update(jti).digest('hex');
+  if (
+    !decoded ||
+    typeof decoded.id !== "number" ||
+    typeof decoded.jti !== "string"
+  ) {
+    throw new AppError(
+      "Invalid refresh token",
+      401,
+      "INVALID_REFRESH_TOKEN",
+    );
+  }
 
-    await redis.set(hash, user.id, 'EX', REFRESH_EXPIRY);
+  const key = crypto.createHash("sha256").update(decoded.jti).digest("hex");
 
-    return refreshToken;
-};
+  // Lua makes "check token exists and consume it" atomic in Redis.
+  const consumed = await redis.eval(
+    `
+      if redis.call("EXISTS", KEYS[1]) == 1 then
+        return redis.call("DEL", KEYS[1])
+      end
+      return 0
+    `,
+    1,
+    key,
+  );
 
-export const refreshToken = async (req, res) => {
-    const startedAt = perfNow();
-    const stages = {};
-    const token = req.cookies.refreshToken;
+  if (consumed !== 1) {
+    throw new AppError(
+      "Refresh token has already been used or revoked",
+      401,
+      "REFRESH_TOKEN_REUSED",
+    );
+  }
 
-    if (!token) {
-        logPerformance({
-            req,
-            endpoint: "POST /user/refresh",
-            statusCode: 401,
-            startedAt,
-            stages,
-            extra: { outcome: "missing_refresh_cookie" },
-        });
-        return res.status(401).json({ message: 'unauthorized' });
-    }
+  // Confirm the token is still associated with an existing account.
+  const userId = Number(decoded.id);
 
-    try {
-        let stageStartedAt = perfNow();
-        let decoded;
+  const user = await (await import("../config/prisma.js")).default.user.findUnique({
+    where: { id: userId },
+    select: { id: true, email: true },
+  });
 
-        try {
-            decoded = jwt.verify(token, process.env.JWT_REFRESH_TOKEN);
-        } finally {
-            stages.jwtVerifyMs = elapsedMs(stageStartedAt);
-        }
+  if (!user || user.email !== decoded.email) {
+    throw new AppError("User no longer exists", 401, "USER_NOT_FOUND");
+  }
 
-        const hash = crypto.createHash('sha256').update(decoded.jti).digest('hex');
+  const accessToken = generateAccessToken(user);
+  const newRefreshToken = await generateRefreshToken(user);
 
-        stageStartedAt = perfNow();
-        const storedUserId = await redis.get(hash);
-        stages.redisGetMs = elapsedMs(stageStartedAt);
+  res.cookie("refreshToken", newRefreshToken, refreshCookieOptions);
 
-        if (!storedUserId) {
-            logPerformance({
-                req,
-                endpoint: "POST /user/refresh",
-                statusCode: 403,
-                startedAt,
-                stages,
-                extra: { outcome: "refresh_token_not_found" },
-            });
-            return res.status(403).json({
-                message: "token reuse detected"
-            });
-        }
-
-        stageStartedAt = perfNow();
-        const deleted = await redis.del(hash);
-        stages.redisDeleteMs = elapsedMs(stageStartedAt);
-
-        if (deleted !== 1) {
-            logPerformance({
-                req,
-                endpoint: "POST /user/refresh",
-                statusCode: 403,
-                startedAt,
-                stages,
-                extra: { outcome: "refresh_token_already_used" },
-            });
-            return res.status(403).json({
-                message: "refresh token already used"
-            });
-        }
-        const user = { id: decoded.id, email: decoded.email };
-
-        stageStartedAt = perfNow();
-        const accessToken = generateAccessToken(user);
-        stages.accessTokenSignMs = elapsedMs(stageStartedAt);
-
-        // generateRefreshToken also persists the new refresh token in Redis.
-        stageStartedAt = perfNow();
-        const newRefreshToken = await generateRefreshToken(user);
-        stages.refreshTokenSignAndRedisSetMs = elapsedMs(stageStartedAt);
-
-        res.cookie('refreshToken', newRefreshToken, {
-            httpOnly: true,
-            sameSite: 'lax',
-            secure: false,
-            maxAge: REFRESH_EXPIRY * 1000
-        });
-
-        logPerformance({
-            req,
-            endpoint: "POST /user/refresh",
-            statusCode: 200,
-            startedAt,
-            stages,
-            extra: { outcome: "success" },
-        });
-
-        res.json({ accessToken });
-
-    } catch (err) {
-        logPerformance({
-            req,
-            endpoint: "POST /user/refresh",
-            statusCode: 403,
-            startedAt,
-            stages,
-            extra: { outcome: "error" },
-        });
-        console.log(err.message);
-        return res.status(403).json({ message: 'invalid token' });
-    }
-};
+  return res.status(200).json({ accesstoken: accessToken });
+});

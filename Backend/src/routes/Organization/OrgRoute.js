@@ -1,43 +1,71 @@
+// Backend/src/routes/Organization/OrgRoute.js
+
 import express from "express";
 import {
-    addOrganization, updateOrganization, deleteOrganization,
-    DataOrganization, DataOrganizationMembers, updateactiveOrgs,
-    getActiveOrgs, StatsData, getOrgTasks
-} from '../../controllers/OrgController.js';
-import { OrgcheckRole } from "../../middlewares/RBACMiddleware.js";
+  addOrganization,
+  updateOrganization,
+  deleteOrganization,
+  DataOrganization,
+  DataOrganizationMembers,
+  updateactiveOrgs,
+  getActiveOrgs,
+  StatsData,
+  getOrgTasks,
+} from "../../controllers/OrgController.js";
+import {
+  OrgAccess,
+  OrgRole,
+} from "../../middlewares/RBACMiddleware.js";
 import { methodLimiter } from "../../middlewares/RateLimiter.js";
+import { asyncHandler } from "../../middlewares/asyncHandler.js";
 import prisma from "../../config/prisma.js";
-import { redis } from "../../config/redis.js";
+import { AppError } from "../../utils/AppError.js";
 
 const router = express.Router();
 
 router.use(methodLimiter);
 
-router.get('/', DataOrganization);
-router.get('/activeorgs', getActiveOrgs);
-router.put('/activeorgs/:id', updateactiveOrgs);
-router.get('/stats/:id', StatsData);
-router.get('/:id/members', DataOrganizationMembers);
-router.get('/:orgId/tasks/', getOrgTasks);
-router.get('/mine', async (req, res) => {
-    try {
-         const data = await prisma.org.findFirst({
-            where: { userId: req.user.id }
-        });
+// The current user's organizations.
+router.get("/", DataOrganization);
+router.get("/activeorgs", getActiveOrgs);
 
-        if (!data) {
-            return res.status(404).json({
-                message: "Organization not found"
-            });
-        }
+// Check access in the controller too.
+router.put("/activeorgs/:id", OrgAccess(), updateactiveOrgs);
+router.get("/stats/:id", OrgAccess(), StatsData);
+router.get("/:id/members", OrgAccess(), DataOrganizationMembers);
+router.get("/:orgId/tasks", OrgAccess(), getOrgTasks);
 
-        res.json(data);
-    } catch (error) {
-        res.status(500).json({ message: error.message });
+// Existing helper route: only the signed-in user's own organization.
+router.get(
+  "/mine",
+  asyncHandler(async (req, res) => {
+    const data = await prisma.org.findFirst({
+      where: { userId: req.user.id },
+      select: {
+        id: true,
+        name: true,
+        userId: true,
+        member_count: true,
+        proj_count: true,
+        createdAt: true,
+      },
+    });
+
+    if (!data) {
+      throw new AppError("Organization not found", 404, "ORG_NOT_FOUND");
     }
-});
-router.post('/add', addOrganization);
-router.patch('/update', OrgcheckRole(), updateOrganization);
-router.delete('/delete/:org_id', deleteOrganization);
+
+    return res.status(200).json(data);
+  }),
+);
+
+// Authenticated users can create an organization; they become its owner/admin.
+router.post("/add", addOrganization);
+
+// Admin/owner can change organization settings.
+router.patch("/update", OrgRole("admin"), updateOrganization);
+
+// Admin/owner can delete the organization. Members use this endpoint to leave.
+router.delete("/delete/:org_id", OrgAccess(), deleteOrganization);
 
 export default router;
