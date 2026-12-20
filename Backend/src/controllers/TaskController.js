@@ -1000,7 +1000,7 @@ export const StatsData = asyncHandler(async (req, res) => {
   const userId = req.user.id;
   const startedAt = perfNow();
   const stages = {};
-
+  const orgAccess = await getOrganizationAccess(userId, orgId);
   let stageStartedAt = perfNow();
   const version = await getOrgDataVersion(orgId);
   const cacheKey = `taskStats:${orgId}:${userId}:v${version}`;
@@ -1022,7 +1022,6 @@ export const StatsData = asyncHandler(async (req, res) => {
   stageStartedAt = perfNow();
 
   // Authorization happens before any cached organization data is returned.
-  const orgAccess = await getOrganizationAccess(userId, orgId);
 
   const projectMemberships = await prisma.proj_member.findMany({
     where: { org_id: orgId, member_id: userId },

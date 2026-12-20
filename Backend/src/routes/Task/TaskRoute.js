@@ -33,7 +33,7 @@ router.get("/:id/assignees", TaskRole("member"), getTaskAssignees);
 router.post("/add", ProjectRole("manager"), AddTask);
 
 // Task-level destructive and assignment operations: admin/manager only
-router.post("/delete", ProjectRole("manager"), DeleteTask);
+router.post("/delete",  TaskRole("member", req => req.body?.data?.id), DeleteTask);
 router.get(
   "/:id/addmemberdata/:proj_id/:org_id",
   ProjectRole("manager"),
@@ -44,6 +44,6 @@ router.post("/:id/removemember", TaskRole("manager"), RemoveMemeber);
 
 // Manager/admin may edit all task fields.
 // A regular member may change only Status; controller enforces the whitelist.
-router.post("/update", TaskRole("member"), UpdateTask);
+router.post("/update",  TaskRole("member", req => req.body?.data?.id), UpdateTask);
 
 export default router;

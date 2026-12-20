@@ -17,7 +17,7 @@ router.use(methodLimiter);
 
 // Project team data: all project members with access can view.
 router.get("/:id", ProjectRole("member"), TeamData);
-router.get("/:id/members", ProjectRole("member"), manyTeamData);
+router.get("/:id/members", ProjectRole("manager"), manyTeamData);
 
 // Remove a project member or remove an assignee from a task:
 // admin/manager only.

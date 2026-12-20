@@ -54,6 +54,13 @@ export const AuditData = asyncHandler(async (req, res) => {
   }
 
   // Resolve and authorize the actual project exactly once.
+  if (proj_id === null) {
+    const access = await getOrganizationAccess(userId, orgId);
+
+    if (!access.isOwner && access.role !== "admin") {
+      throw new AppError("Forbidden", 403, "AUDIT_ACCESS_DENIED");
+    }
+  }
   if (proj_id !== null) {
     const project = await prisma.project.findUnique({
       where: { id: proj_id },
@@ -90,8 +97,7 @@ export const AuditData = asyncHandler(async (req, res) => {
     const canReadProjectAudit =
       orgAccess.isOwner ||
       orgAccess.role === "admin" ||
-      orgAccess.role === "manager" ||
-      Boolean(projectMembership);
+      ["admin", "manager"].includes(projectMembership?.role);
 
     if (!canReadProjectAudit) {
       throw new AppError(

@@ -1,41 +1,59 @@
 import express from "express";
+
 import {
-  TeamData,
-  DeleteMember,
-  deleteTask,
-  manyTeamData,
-  teamTaskData,
-} from "../../controllers/TeamController.js";
+  projData,
+  addProject,
+  projectDelete,
+  reassignProject,
+  OneProjData,
+  getMember,
+  UpdateProject,
+  userData,
+  ManagerData,
+} from "../../controllers/ProjController.js";
+
 import {
+  OrgRole,
   ProjectRole,
-  TaskRole,
 } from "../../middlewares/RBACMiddleware.js";
-import { methodLimiter } from "../../middlewares/RateLimiter.js";
+
+import {
+  methodLimiter,
+} from "../../middlewares/RateLimiter.js";
 
 const router = express.Router();
 
 router.use(methodLimiter);
 
-// Team list: any project member with access.
-router.get("/:id", ProjectRole("member"), TeamData);
+// Create a project
+router.post("/", OrgRole("admin"), addProject);
 
-// This response includes other members' assigned tasks.
-// Limit viewing these lists to project admins/managers.
-router.get("/:id/members", ProjectRole("manager"), manyTeamData);
+// Update a project
+router.put("/update", ProjectRole("manager"), UpdateProject);
 
-// Remove project membership.
-router.post("/:id/delete", ProjectRole("manager"), DeleteMember);
+// Reassign a project
+router.patch("/:id/reassign", ProjectRole("admin"), reassignProject);
 
-// Remove one user's assignment from a specific task.
-// The controller receives task_id, so authorize by task ID.
-router.post("/delete/task", TaskRole("manager"), deleteTask);
+// Delete a project
+router.delete("/:id", ProjectRole("admin"), projectDelete);
 
-// View tasks for a member; controller checks whether the caller
-// can view that member's task list.
+// Get a single project
+router.get("/one/:id", ProjectRole("member"), OneProjData);
+
+// Get current user's project membership
+router.get("/user/:id", ProjectRole("member"), userData);
+
+// Get organization's accessible projects
+router.get("/data/:orgId", OrgRole("member"), projData);
+
+// Get project members
+router.get("/members/:id/:org_id", ProjectRole("admin"), getMember);
+
+// Get manager data
 router.get(
-  "/member/:proj_id/:member_id",
-  ProjectRole("member"),
-  teamTaskData,
+  "/managerData/:proj_id/:org_id",
+  ProjectRole("admin"),
+  ManagerData,
 );
 
 export default router;

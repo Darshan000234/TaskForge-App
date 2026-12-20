@@ -104,5 +104,5 @@ export const refreshToken = asyncHandler(async (req, res) => {
 
   res.cookie("refreshToken", newRefreshToken, refreshCookieOptions);
 
-  return res.status(200).json({ accesstoken: accessToken });
+  return res.status(200).json({ accessToken });
 });

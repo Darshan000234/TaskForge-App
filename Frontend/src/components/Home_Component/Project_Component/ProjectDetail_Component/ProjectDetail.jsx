@@ -132,7 +132,7 @@ const ProjectDetail = () => {
       </button>
 
       <ProjectInfoCard
-        role={User?.member?.role}
+        role={User?.role}
         project={project}
         taskCount={tasks.length}
         org={org}
@@ -164,7 +164,7 @@ const ProjectDetail = () => {
             proj_id={id}
             filterOverride={filterOverride}
             onTasksChange={setTasks}
-            role={User?.member?.role}
+            role={User?.role}
           />
         )}
 
@@ -173,7 +173,7 @@ const ProjectDetail = () => {
             org={org}
             proj_id={id}
             onTaskAssigneeRemoved={handleTaskAssigneeRemoved}
-            role={User?.member?.role}
+            role={User?.role}
           />
         )}
 

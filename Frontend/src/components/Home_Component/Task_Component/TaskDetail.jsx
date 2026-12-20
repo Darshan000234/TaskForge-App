@@ -215,7 +215,7 @@ const TaskDetail = ({
     const userData = async () => {
       try {
         const res = await api.get(`/orgs/proj/user/${task?.projectId}`);
-        setUser(res.data.member);
+        setUser(res.data);
       } catch (error) {
         toast.error(error.message)
       }

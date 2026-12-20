@@ -19,7 +19,7 @@ const createLimiter = (max, windowMs, name) => {
         return `rate:${name}:user:${req.user.id}`;
       }
 
-      return `rate:${name}:ip:${ipKeyGenerator(req)}`;
+      return `rate:${name}:ip:${ipKeyGenerator(req.ip)}`;
     },
 
     standardHeaders: true,

@@ -104,11 +104,7 @@ export const registerUser = asyncHandler(async (req, res) => {
   }
 
   if (usernameExists) {
-    throw new AppError(
-      "Username already exists",
-      409,
-      "USERNAME_EXISTS",
-    );
+    throw new AppError("Username already exists", 409, "USERNAME_EXISTS");
   }
 
   const hashedPassword = await bcrypt.hash(password, 12);
@@ -123,7 +119,7 @@ export const registerUser = asyncHandler(async (req, res) => {
         password: hashedPassword,
         authProvider: "local",
       },
-      select: safeUserSelect,
+      select: { ...safeUserSelect },
     });
   } catch (error) {
     // Handle concurrent signup requests without leaking database details.
@@ -170,17 +166,12 @@ export const LoginUser = asyncHandler(async (req, res) => {
   });
 
   // Same response for unknown user and incorrect password.
-  const valid =
-    user?.password
-      ? await bcrypt.compare(password, user.password)
-      : false;
+  const valid = user?.password
+    ? await bcrypt.compare(password, user.password)
+    : false;
 
   if (!user || !valid) {
-    throw new AppError(
-      "Invalid email or password",
-      401,
-      "INVALID_CREDENTIALS",
-    );
+    throw new AppError("Invalid email or password", 401, "INVALID_CREDENTIALS");
   }
 
   const publicUser = {
@@ -224,21 +215,21 @@ export const google = asyncHandler(async (req, res) => {
       timeout: 5000,
     });
   } catch {
-    throw new AppError(
-      "Invalid Google token",
-      401,
-      "INVALID_GOOGLE_TOKEN",
-    );
+    throw new AppError("Invalid Google token", 401, "INVALID_GOOGLE_TOKEN");
   }
 
-  const { sub, email: rawEmail, name: rawName, email_verified } =
-    googleResponse.data ?? {};
+  const {
+    sub,
+    email: rawEmail,
+    name: rawName,
+    email_verified,
+  } = googleResponse.data ?? {};
 
   const email = normalizeEmail(rawEmail);
   const name = typeof rawName === "string" ? rawName.trim() : "";
 
   // Only accept profiles verified by the trusted Google user-info endpoint.
-  if (!sub || !email || email_verified === false) {
+  if (!sub || !email || email_verified !== true) {
     throw new AppError(
       "Google account could not be verified",
       401,
@@ -248,17 +239,18 @@ export const google = asyncHandler(async (req, res) => {
 
   let user = await prisma.user.findUnique({
     where: { email },
-    select: safeUserSelect,
+    select: { ...safeUserSelect, googleId: true },
   });
 
   if (!user) {
     const baseUsername =
-      name.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 12) ||
-      "user";
+      name
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, "")
+        .slice(0, 12) || "user";
 
     for (let attempt = 0; attempt < 5 && !user; attempt++) {
-      const username =
-        `${baseUsername}_${crypto.randomBytes(4).toString("hex")}`;
+      const username = `${baseUsername}_${crypto.randomBytes(4).toString("hex")}`;
 
       try {
         user = await prisma.user.create({
@@ -289,15 +281,15 @@ export const google = asyncHandler(async (req, res) => {
         "GOOGLE_ACCOUNT_CREATION_CONFLICT",
       );
     }
-  } else if (user.googleId && user.googleId !== sub) {
+  }
+
+  if (user.googleId && user.googleId !== sub) {
     throw new AppError(
       "Google identity does not match this account",
       409,
       "GOOGLE_ID_MISMATCH",
     );
   } else if (!user.googleId) {
-    // Linking an existing email must follow your account-linking policy.
-    // Do not silently attach Google identity to an unverified local account.
     throw new AppError(
       "Sign in using your existing account before linking Google",
       409,
@@ -319,10 +311,7 @@ export const LogoutUser = asyncHandler(async (req, res) => {
 
   if (token) {
     try {
-      const decoded = jwt.verify(
-        token,
-        process.env.JWT_REFRESH_TOKEN,
-      );
+      const decoded = jwt.verify(token, process.env.JWT_REFRESH_TOKEN);
 
       if (decoded.jti) {
         await redis.del(hashRefreshJti(decoded.jti));

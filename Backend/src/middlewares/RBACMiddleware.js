@@ -225,9 +225,9 @@ export const ProjectRole = (requiredRole = "member") =>
     next();
   });
 
-export const TaskRole = (requiredRole = "member") =>
+export const TaskRole = (requiredRole = "member",idFrom = resolveTaskId) =>
   asyncHandler(async (req, res, next) => {
-    const taskId = resolveTaskId(req);
+    const taskId = parseId(idFrom(req));
 
     if (!taskId) {
       throw new AppError("Invalid task ID", 400, "INVALID_TASK_ID");

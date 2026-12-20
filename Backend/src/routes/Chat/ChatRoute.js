@@ -25,6 +25,7 @@ router.get(
 router.post(
   "/message/sent",
   chatLimiter,
+  TaskRole("member", req => req.body?.task_id),
   upload.single("file"),
   sentMessage,
 );
